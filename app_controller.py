@@ -1057,18 +1057,23 @@ async def _obtener_dias_disponibles(ws_url: str) -> list[int]:
     return result.get("value", [])
 
 
-async def _extraer_horarios_dia(ws_url: str, dia_label: int) -> list[dict]:
+async def _extraer_horarios_dia(ws_url: str, dia_label: int | None = None) -> list[dict]:
     """Clickea un día (por label del calendario) y extrae los horarios.
     El 'dia' de cada turno se deriva preferentemente del campo 'fecha' que reporta el portal
     (ej. '15-JUN-26'), no del label del botón clickeado. Esto asegura que el filtro min_dia
     y el turno más cercano usen el día real del turno.
     """
     await _dismiss_blocking_dialogs(ws_url)
+    # dia_label=None: no clickea nada, solo lee la lista que el portal muestra ahora
+    # (el portal auto-selecciona el día más cercano; ese botón puede no ser clickeable).
+    hay_click = "true" if dia_label is not None else "false"
+    dl_js = "null" if dia_label is None else str(dia_label)
     js = f"""
 (async () => {{
-    const dayBtn = [...document.querySelectorAll('button.turno-disponible')]
-        .find(b => b.textContent.trim() === '{dia_label}');
-    if (!dayBtn) return JSON.stringify([]);
+    const hayClick = {hay_click};
+    const dayBtn = hayClick ? [...document.querySelectorAll('button.turno-disponible')]
+        .find(b => b.textContent.trim() === '{dl_js}') : null;
+    if (hayClick && !dayBtn) return JSON.stringify([]);
     const MES_NUM = {{enero:1,febrero:2,marzo:3,abril:4,mayo:5,junio:6,julio:7,agosto:8,
                      septiembre:9,setiembre:9,octubre:10,noviembre:11,diciembre:12}};
     const AB = ['','ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
@@ -1123,9 +1128,9 @@ async def _extraer_horarios_dia(ws_url: str, dia_label: int) -> list[dict]:
     const _vacio = JSON.stringify([]);
 
     const antes = _sig();
-    dayBtn.click();
+    if (hayClick) dayBtn.click();
     // Espera dinámica: hasta que la lista cambie (o, si no cambia, se vea estable ≥700ms). Máx 4s.
-    {{
+    if (hayClick) {{
         const t0 = Date.now();
         let prev = null;
         while (Date.now() - t0 < 4000) {{
@@ -1138,8 +1143,8 @@ async def _extraer_horarios_dia(ws_url: str, dia_label: int) -> list[dict]:
 
     const turnos = parsear();
     for (const t of turnos) {{
-        if (t.dia == null) t.dia = {dia_label};
-        t.dia_label = {dia_label};
+        if (t.dia == null) t.dia = {dl_js};
+        t.dia_label = {dl_js};
     }}
     return JSON.stringify(turnos);
 }})()
@@ -1253,6 +1258,18 @@ async def buscar_turnos_en_rango(
 
     todos_los_turnos: list[dict] = []
     hubo_dias = False
+    hallado_en_rango = False
+
+    # Lista que el portal ya muestra tras Buscar (día más cercano auto-seleccionado).
+    # Ese día puede no tener botón clickeable, así que se lee sin hacer click.
+    inicial = await _extraer_horarios_dia(ws_url, None)
+    for h in inicial:
+        h["_mes_num"] = h.get("_mes_num") or _parse_mes_from_fecha(h.get("fecha")) or 0
+        h["mes"] = MESES_INV.get(h["_mes_num"], "")
+    if inicial:
+        log.info("Lista inicial del portal: %d turnos (primero: %s %s)",
+                 len(inicial), inicial[0].get("fecha"), inicial[0].get("hora"))
+        todos_los_turnos.extend(inicial)
 
     for mes_n, an in meses_a_visitar:
         nav_result = await _navegar_a_mes(ws_url, mes_n, an)
@@ -1264,6 +1281,7 @@ async def buscar_turnos_en_rango(
 
         dias = await _obtener_dias_disponibles(ws_url)
         hubo_dias = hubo_dias or bool(dias)
+        log.info("Días con turno en %s %s: %s", mes_n, an, sorted(dias))
         mes_num_actual = _mes_a_num(mes_n)
         for dia_label in sorted(dias):
             # No clickear días que el filtro de rango descartaría igual
@@ -1283,8 +1301,9 @@ async def buscar_turnos_en_rango(
                 inicio <= (int(h.get("anio") or 0), int(h.get("_mes_num") or 0), int(h.get("dia") or 0)) <= fin
                 for h in horarios
             ):
+                hallado_en_rango = True
                 break  # días en orden ascendente: el primero con turnos en rango es el más cercano
-        if solo_cercano and todos_los_turnos:
+        if solo_cercano and hallado_en_rango:
             break
 
     if hubo_dias and not todos_los_turnos:

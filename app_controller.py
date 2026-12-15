@@ -828,23 +828,41 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
         inp.dispatchEvent(new Event('change', {{bubbles:true}}));
     }}
 
-    // Especialidad
-    typeInto(inputs[0], '{especialidad}');
-    // Esperar hasta 4s a que aparezcan las opciones
-    // Espera hasta que exista una opción que COINCIDA (no cualquier opción)
-    const espOpts = await (async () => {{
-        let opts = [];
-        for (let i = 0; i < 40; i++) {{
+    // Escribe en el autocomplete y espera una opción que coincida; reintenta si el panel no abre
+    async function elegirOpcion(idx, texto, etiqueta) {{
+        const needle = texto.toLowerCase();
+        let ultimas = [];
+        for (let intento = 0; intento < 3; intento++) {{
             _tryDismissBlocking();
-            opts = [...document.querySelectorAll('mat-option')];
-            if (opts.some(o => o.textContent.toLowerCase().includes('{especialidad.lower()}'))) return opts;
+            // Re-consultar inputs: Angular puede haber re-renderizado y dejado referencias viejas
+            const fresh = document.querySelectorAll('input[id^="mat-input"]');
+            if (fresh.length > idx) inputs = fresh;
+            const inp = inputs[idx];
+            inp.blur();
             await new Promise(r => setTimeout(r, 100));
+            typeInto(inp, texto);
+            inp.dispatchEvent(new KeyboardEvent('keydown', {{bubbles:true, key:'ArrowDown'}}));
+            const dl = Date.now() + 2500;
+            while (Date.now() < dl) {{
+                _tryDismissBlocking();
+                ultimas = [...document.querySelectorAll('mat-option')];
+                const m = ultimas.find(o => o.textContent.toLowerCase().includes(needle));
+                if (m) return {{ok: m}};
+                await new Promise(r => setTimeout(r, 100));
+            }}
+            await new Promise(r => setTimeout(r, 300));
         }}
-        return opts;
-    }})();
-    const espMatch = espOpts.find(o => o.textContent.toLowerCase().includes('{especialidad.lower()}'));
-    if (!espMatch) return 'ERROR: especialidad no encontrada (opciones vistas: ' +
-        espOpts.slice(0, 8).map(o => o.textContent.trim()).join(' | ') + ')';
+        const vis = (document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 250);
+        return {{err: 'ERROR: ' + etiqueta + ' no encontrad@ (opciones vistas: ' +
+            ultimas.slice(0, 8).map(o => o.textContent.trim()).join(' | ') +
+            '; inputs=' + document.querySelectorAll('input[id^="mat-input"]').length +
+            '; texto visible: ' + vis + ')'}};
+    }}
+
+    // Especialidad
+    const espRes = await elegirOpcion(0, '{especialidad}', 'especialidad');
+    if (espRes.err) return espRes.err.replace('encontrad@', 'encontrada');
+    const espMatch = espRes.ok;
     espMatch.click();
     // Espera dinámica: lista de opciones cerrada y campo profesional habilitado (máx 2s)
     for (let i = 0; i < 40; i++) {{
@@ -855,21 +873,9 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
     await new Promise(r => setTimeout(r, 100));
 
     // Profesional
-    typeInto(inputs[1], '{profesional}');
-    // Esperar hasta 4s a que aparezcan las opciones
-    const proOpts = await (async () => {{
-        let opts = [];
-        for (let i = 0; i < 40; i++) {{
-            _tryDismissBlocking();
-            opts = [...document.querySelectorAll('mat-option')];
-            if (opts.some(o => o.textContent.toLowerCase().includes('{profesional.lower()}'))) return opts;
-            await new Promise(r => setTimeout(r, 100));
-        }}
-        return opts;
-    }})();
-    const proMatch = proOpts.find(o => o.textContent.toLowerCase().includes('{profesional.lower()}'));
-    if (!proMatch) return 'ERROR: profesional no encontrado (opciones vistas: ' +
-        proOpts.slice(0, 8).map(o => o.textContent.trim()).join(' | ') + ')';
+    const proRes = await elegirOpcion(1, '{profesional}', 'profesional');
+    if (proRes.err) return proRes.err.replace('encontrad@', 'encontrado');
+    const proMatch = proRes.ok;
     proMatch.click();
     for (let i = 0; i < 20; i++) {{
         _tryDismissBlocking();

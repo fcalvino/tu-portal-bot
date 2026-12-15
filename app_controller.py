@@ -807,9 +807,9 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
             pres.click();
         }}
     }})();
-    await new Promise(r => setTimeout(r, 150));
+    await new Promise(r => setTimeout(r, 400));
     _tryDismissBlocking();
-    await new Promise(r => setTimeout(r, 100));
+    await new Promise(r => setTimeout(r, 300));
 
     // Setter nativo para disparar correctamente Angular change detection en headless
     const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -831,17 +831,20 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
     // Especialidad
     typeInto(inputs[0], '{especialidad}');
     // Esperar hasta 4s a que aparezcan las opciones
+    // Espera hasta que exista una opción que COINCIDA (no cualquier opción)
     const espOpts = await (async () => {{
-        for (let i = 0; i < 20; i++) {{
+        let opts = [];
+        for (let i = 0; i < 40; i++) {{
             _tryDismissBlocking();
-            const opts = [...document.querySelectorAll('mat-option')];
-            if (opts.length > 0) return opts;
-            await new Promise(r => setTimeout(r, 200));
+            opts = [...document.querySelectorAll('mat-option')];
+            if (opts.some(o => o.textContent.toLowerCase().includes('{especialidad.lower()}'))) return opts;
+            await new Promise(r => setTimeout(r, 100));
         }}
-        return [];
+        return opts;
     }})();
     const espMatch = espOpts.find(o => o.textContent.toLowerCase().includes('{especialidad.lower()}'));
-    if (!espMatch) return 'ERROR: especialidad no encontrada';
+    if (!espMatch) return 'ERROR: especialidad no encontrada (opciones vistas: ' +
+        espOpts.slice(0, 8).map(o => o.textContent.trim()).join(' | ') + ')';
     espMatch.click();
     // Espera dinámica: lista de opciones cerrada y campo profesional habilitado (máx 2s)
     for (let i = 0; i < 40; i++) {{
@@ -855,16 +858,18 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
     typeInto(inputs[1], '{profesional}');
     // Esperar hasta 4s a que aparezcan las opciones
     const proOpts = await (async () => {{
-        for (let i = 0; i < 20; i++) {{
+        let opts = [];
+        for (let i = 0; i < 40; i++) {{
             _tryDismissBlocking();
-            const opts = [...document.querySelectorAll('mat-option')];
-            if (opts.length > 0) return opts;
-            await new Promise(r => setTimeout(r, 200));
+            opts = [...document.querySelectorAll('mat-option')];
+            if (opts.some(o => o.textContent.toLowerCase().includes('{profesional.lower()}'))) return opts;
+            await new Promise(r => setTimeout(r, 100));
         }}
-        return [];
+        return opts;
     }})();
     const proMatch = proOpts.find(o => o.textContent.toLowerCase().includes('{profesional.lower()}'));
-    if (!proMatch) return 'ERROR: profesional no encontrado';
+    if (!proMatch) return 'ERROR: profesional no encontrado (opciones vistas: ' +
+        proOpts.slice(0, 8).map(o => o.textContent.trim()).join(' | ') + ')';
     proMatch.click();
     for (let i = 0; i < 20; i++) {{
         _tryDismissBlocking();

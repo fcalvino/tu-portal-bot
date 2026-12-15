@@ -745,6 +745,9 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
         return "ERROR: no se reconectó CDP tras recarga", ws_url
     ws_url = target["webSocketDebuggerUrl"]
 
+    # Hook de XHR para aprender la llamada de turnosDisponiblesMes (vía rápida)
+    await _instalar_hook(ws_url)
+
     # Cerrar cualquier modal informativo o aviso que aparezca al cargar /reservarTurno
     if await _dismiss_blocking_dialogs(ws_url):
         log.info("Dialog bloqueante cerrado después de cargar reservarTurno (posible aviso de anteojos / oftalmología u otro)")
@@ -1157,6 +1160,208 @@ async def _extraer_horarios_dia(ws_url: str, dia_label: int | None = None) -> li
         return []
 
 
+# ---------------------------------------------------------------------------
+# Vía rápida: consultar el endpoint del portal (turnosDisponiblesMes) desde la página abierta
+# ---------------------------------------------------------------------------
+# El portal arma el calendario y la lista con UNA llamada por mes:
+#   POST /tuportal/api/turnos/turnosDisponiblesMes   (fecha = "DDMMYYYY")
+# que devuelve los turnos de TODAS las agendas de la especialidad; el filtro por profesional
+# se hace en el cliente. El primer ciclo aprende URL/headers/cuerpo de la llamada real del
+# portal (hook de XHR); los siguientes repiten esa llamada con `fetch` sin recargar ni llenar
+# el formulario. Si algo falla (token vencido, formato distinto), se usa el flujo completo.
+
+USAR_API = os.environ.get("TU_PORTAL_API", "1") != "0"
+_API: dict | None = None  # plantilla aprendida: {"url", "headers", "body"}
+
+_HOOK_JS = r"""
+(() => {
+    if (window.__tpHook) return 'already';
+    window.__tpHook = true;
+    window.__tpCap = [];
+    const oOpen = XMLHttpRequest.prototype.open;
+    const oSet = XMLHttpRequest.prototype.setRequestHeader;
+    const oSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) {
+        this.__tp = {method: m, url: String(u), headers: {}};
+        return oOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
+        if (this.__tp) this.__tp.headers[k] = v;
+        return oSet.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function (b) {
+        const t = this.__tp;
+        if (t && t.url.includes('turnosDisponiblesMes')) {
+            t.body = b;
+            this.addEventListener('loadend', () => { t.status = this.status; window.__tpCap.push(t); });
+        }
+        return oSend.apply(this, arguments);
+    };
+    return 'hooked';
+})()
+"""
+
+_LEER_PLANTILLA_JS = r"""
+(() => {
+    const c = (window.__tpCap || []).filter(x => x.status === 200 && x.body);
+    if (!c.length) return JSON.stringify(null);
+    const x = c[c.length - 1];
+    return JSON.stringify({url: x.url, headers: x.headers, body: x.body});
+})()
+"""
+
+_FETCH_MESES_JS = r"""
+(async () => {
+    const cfg = __CFG__;
+    const norm = s => String(s || '').toLowerCase().normalize('NFD')
+        .replace(/[̀-ͯ]/g, '').replace(/\s+/g, ' ').trim();
+    const needle = norm(cfg.profesional);
+    try {
+        const resps = await Promise.all(cfg.fechas.map(async f => {
+            const r = await fetch(cfg.url, {
+                method: 'POST', headers: cfg.headers, credentials: 'include',
+                body: JSON.stringify(Object.assign({}, cfg.body, {fecha: f})),
+            });
+            if (r.status !== 200) return {status: r.status};
+            return {status: 200, data: await r.json()};
+        }));
+        const bad = resps.find(x => x.status !== 200);
+        if (bad) return JSON.stringify({error: 'status ' + bad.status, status: bad.status});
+        const items = [];
+        let total = 0;
+        for (const x of resps) {
+            if (!Array.isArray(x.data)) return JSON.stringify({error: 'formato inesperado'});
+            total += x.data.length;
+            for (const it of x.data) if (norm(it.agendaNombre).includes(needle)) items.push(it);
+        }
+        return JSON.stringify({ok: true, items, total});
+    } catch (e) {
+        return JSON.stringify({error: String(e)});
+    }
+})()
+"""
+
+_HEADERS_REUSABLES = ("authorization", "application", "content-type", "accept")
+
+
+async def _instalar_hook(ws_url: str) -> None:
+    """Instala el hook de XHR en la página actual (idempotente)."""
+    if not USAR_API:
+        return
+    try:
+        await _cdp_eval(ws_url, _HOOK_JS, timeout=5.0)
+    except Exception as e:
+        log.debug("No se pudo instalar hook de XHR: %s", e)
+
+
+async def _aprender_api(ws_url: str) -> bool:
+    """Toma de la llamada real del portal la plantilla (url/headers/cuerpo) para la vía rápida."""
+    global _API
+    if not USAR_API:
+        return False
+    try:
+        r = await _cdp_eval(ws_url, _LEER_PLANTILLA_JS, timeout=5.0)
+        data = json.loads(r.get("value") or "null")
+        if not data:
+            return False
+        body = json.loads(data["body"])
+        headers = {k: v for k, v in (data.get("headers") or {}).items()
+                   if k.lower() in _HEADERS_REUSABLES}
+        if "authorization" not in {k.lower() for k in headers} or not isinstance(body, dict) or "fecha" not in body:
+            return False
+        url = data["url"]  # puede ser relativa: fetch desde la página la resuelve al mismo origen
+        _API = {"url": url, "headers": headers, "body": body}
+        log.info("Vía rápida lista (aprendida de la llamada del portal)")
+        return True
+    except Exception as e:
+        log.debug("No se pudo aprender la API: %s", e)
+        return False
+
+
+def _fechas_api(meses: list[tuple[str, int]], hoy=None) -> list[str]:
+    """Valores de `fecha` (DDMMYYYY) para cada mes. Mes actual: hoy; futuros: día 1; pasados: se omiten."""
+    from datetime import date
+    hoy = hoy or date.today()
+    out = []
+    for nombre, anio in meses:
+        m = _mes_a_num(nombre)
+        if not m:
+            continue
+        if (anio, m) < (hoy.year, hoy.month):
+            continue
+        if (anio, m) == (hoy.year, hoy.month):
+            out.append(f"{hoy.day:02d}{m:02d}{anio}")
+        else:
+            out.append(f"01{m:02d}{anio}")
+    return out
+
+
+def _item_a_turno(it: dict) -> dict | None:
+    """Convierte un ítem de turnosDisponiblesMes al formato de turno del bot."""
+    mt = re.match(r"^(\d{2})-([A-Z]{3})-(\d{2})$", str(it.get("fecha", "")))
+    if not mt or not it.get("hora"):
+        return None
+    mes_num = ABREV_TO_NUM.get(mt.group(2), 0)
+    return {
+        "fecha": it["fecha"],
+        "hora": it["hora"],
+        "profesional": it.get("agendaNombre"),
+        "lugar": it.get("lugarAtencion"),
+        "direccion": it.get("direccionAtencion"),
+        "dia": int(mt.group(1)),
+        "_mes_num": mes_num,
+        "mes": MESES_INV.get(mes_num, ""),
+        "anio": 2000 + int(mt.group(3)),
+    }
+
+
+async def _turnos_via_api(ws_url: str, profesional: str, meses: list[tuple[str, int]]) -> list[dict] | None:
+    """Turnos del profesional en esos meses usando la vía rápida; None si no se pudo (→ flujo completo)."""
+    if not (USAR_API and _API):
+        return None
+    fechas = _fechas_api(meses)
+    if not fechas:
+        return []
+    cfg = {"url": _API["url"], "headers": _API["headers"], "body": _API["body"],
+           "fechas": fechas, "profesional": profesional}
+    js = _FETCH_MESES_JS.replace("__CFG__", json.dumps(cfg))
+    try:
+        r = await _cdp_eval(ws_url, js, timeout=20.0)
+        data = json.loads(r.get("value") or "{}")
+    except Exception as e:
+        log.info("Vía rápida falló (%s), usando flujo completo", e)
+        return None
+    if not data.get("ok"):
+        log.info("Vía rápida no disponible (%s), usando flujo completo", data.get("error", "sin respuesta"))
+        return None
+    turnos = [t for t in (_item_a_turno(it) for it in data["items"]) if t]
+    log.info("Vía rápida: %d turnos de %s (de %d en total, %d meses)",
+             len(turnos), profesional, data.get("total", 0), len(fechas))
+    return turnos
+
+
+def _resultado_rango(turnos: list[dict], inicio: tuple, fin: tuple, mensaje_vacio: str,
+                     solo_cercano: bool = False, recortar_a_primer_dia: bool = False) -> dict:
+    """Filtra por rango (año, mes, día) inclusivo, ordena y arma el resultado estándar."""
+    filtrados = []
+    for t in _deduplicar_turnos(turnos):
+        d = int(t.get("dia") or 0)
+        mn = int(t.get("_mes_num") or 0)
+        if not (inicio <= (int(t.get("anio") or 0), mn, d) <= fin):
+            continue
+        filtrados.append(t)
+
+    if not filtrados:
+        return {"encontrado": False, "turnos": [], "turno_cercano": None,
+                "error": None, "mensaje": mensaje_vacio}
+
+    filtrados.sort(key=lambda t: (t.get("anio", 0), t.get("_mes_num", 99), t.get("dia", 99), t.get("hora", "99:99")))
+    if solo_cercano and recortar_a_primer_dia:
+        k = (filtrados[0].get("anio"), filtrados[0].get("_mes_num"), filtrados[0].get("dia"))
+        filtrados = [t for t in filtrados if (t.get("anio"), t.get("_mes_num"), t.get("dia")) == k]
+    return {"encontrado": True, "turnos": filtrados, "turno_cercano": filtrados[0], "error": None}
+
+
 async def _texto_visible(ws_url: str, n: int = 500) -> str:
     """Texto visible de la página (para diagnóstico cuando la extracción no devuelve nada)."""
     try:
@@ -1208,30 +1413,6 @@ async def buscar_turnos_en_rango(
 
     Retorna el mismo contrato que buscar_turno_mas_cercano.
     """
-    ws_url = await ensure_session()
-    if not ws_url:
-        return {"encontrado": False, "turnos": [], "turno_cercano": None,
-                "error": "No se pudo establecer sesión CDP"}
-
-    search_result, ws_url = await _reiniciar_y_buscar(ws_url, especialidad, profesional)
-
-    if search_result == "SESSION_EXPIRED":
-        log.info("Sesión expirada en rango, re-estableciendo...")
-        ws_url = await ensure_session()
-        if not ws_url:
-            return {"encontrado": False, "turnos": [], "turno_cercano": None,
-                    "error": "Re-login fallido tras sesión expirada"}
-        search_result, ws_url = await _reiniciar_y_buscar(ws_url, especialidad, profesional)
-
-    if search_result.startswith("ERROR"):
-        return {"encontrado": False, "turnos": [], "turno_cercano": None,
-                "error": search_result}
-
-    # Cerrar avisos que puedan haber aparecido después del submit (anteojos etc.)
-    if await _dismiss_blocking_dialogs(ws_url):
-        log.info("Dialog informativo cerrado antes de navegar meses")
-        await asyncio.sleep(0.8)
-
     # Determinar meses a visitar (simple para rango Jun-Jul u otro par consecutivo)
     m_desde_num = _mes_a_num(mes_desde)
     m_hasta_num = _mes_a_num(mes_hasta)
@@ -1255,6 +1436,41 @@ async def buscar_turnos_en_rango(
 
     inicio = (anio_desde, m_desde_num or 0, dia_desde)
     fin = (anio_hasta, m_hasta_num or 0, dia_hasta)
+
+    mensaje_vacio = (f"Sin turnos disponibles entre el {dia_desde} de {mes_desde} "
+                     f"y el {dia_hasta} de {mes_hasta} {anio_hasta}")
+
+    ws_url = await ensure_session()
+    if not ws_url:
+        return {"encontrado": False, "turnos": [], "turno_cercano": None,
+                "error": "No se pudo establecer sesión CDP"}
+
+    # Vía rápida: repetir la llamada del portal desde la página abierta (sin recargar ni formulario)
+    turnos_api = await _turnos_via_api(ws_url, profesional, meses_a_visitar)
+    if turnos_api is not None:
+        return _resultado_rango(turnos_api, inicio, fin, mensaje_vacio,
+                                solo_cercano=solo_cercano, recortar_a_primer_dia=True)
+
+    search_result, ws_url = await _reiniciar_y_buscar(ws_url, especialidad, profesional)
+
+    if search_result == "SESSION_EXPIRED":
+        log.info("Sesión expirada en rango, re-estableciendo...")
+        ws_url = await ensure_session()
+        if not ws_url:
+            return {"encontrado": False, "turnos": [], "turno_cercano": None,
+                    "error": "Re-login fallido tras sesión expirada"}
+        search_result, ws_url = await _reiniciar_y_buscar(ws_url, especialidad, profesional)
+
+    if search_result.startswith("ERROR"):
+        return {"encontrado": False, "turnos": [], "turno_cercano": None,
+                "error": search_result}
+
+    # Cerrar avisos que puedan haber aparecido después del submit (anteojos etc.)
+    if await _dismiss_blocking_dialogs(ws_url):
+        log.info("Dialog informativo cerrado antes de navegar meses")
+        await asyncio.sleep(0.8)
+
+    await _aprender_api(ws_url)
 
     todos_los_turnos: list[dict] = []
     hubo_dias = False
@@ -1310,36 +1526,7 @@ async def buscar_turnos_en_rango(
         log.warning("Hay días disponibles en el calendario pero no se extrajo ningún horario. "
                     "Texto visible: %s", await _texto_visible(ws_url, 600))
 
-    todos_los_turnos = _deduplicar_turnos(todos_los_turnos)
-
-    # Filtro INCLUSIVO por rango
-    filtrados = []
-    for t in todos_los_turnos:
-        d = int(t.get("dia") or 0)
-        mn = int(t.get("_mes_num") or 0)
-        if not (inicio <= (int(t.get("anio") or 0), mn, d) <= fin):
-            continue
-        filtrados.append(t)
-
-    if not filtrados:
-        return {
-            "encontrado": False,
-            "turnos": [],
-            "turno_cercano": None,
-            "error": None,
-            "mensaje": f"Sin turnos disponibles entre el {dia_desde} de {mes_desde} y el {dia_hasta} de {mes_hasta} {anio_hasta}",
-        }
-
-    # Orden cronológico real
-    filtrados.sort(key=lambda t: (t.get("anio", 0), t.get("_mes_num", 99), t.get("dia", 99), t.get("hora", "99:99")))
-    cercano = filtrados[0]
-
-    return {
-        "encontrado": True,
-        "turnos": filtrados,
-        "turno_cercano": cercano,
-        "error": None,
-    }
+    return _resultado_rango(todos_los_turnos, inicio, fin, mensaje_vacio)
 
 
 async def buscar_turno_mas_cercano(

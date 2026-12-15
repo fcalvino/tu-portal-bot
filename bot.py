@@ -146,6 +146,9 @@ def enviar_telegram(texto: str) -> None:
         log.error("Error enviando Telegram: %s", e)
 
 
+MAX_LISTADO = 15  # turnos listados en la notificación (Telegram limita el mensaje a 4096 caracteres)
+
+
 def notificar(turno: dict, todos: list[dict]) -> None:
     """Notificación sonora + macOS + Telegram + consola."""
     fecha = turno.get("fecha", "?")
@@ -180,8 +183,10 @@ def notificar(turno: dict, todos: list[dict]) -> None:
     )
     if len(todos) > 1:
         tg_msg += f"\n\nTotal disponibles: {len(todos)}"
-        for t in todos:
+        for t in todos[:MAX_LISTADO]:
             tg_msg += f"\n  • Día {t.get('dia')}: {t.get('hora')} ({t.get('lugar', '')})"
+        if len(todos) > MAX_LISTADO:
+            tg_msg += f"\n  … y {len(todos) - MAX_LISTADO} más"
     enviar_telegram(tg_msg)
 
     # Consola
@@ -191,8 +196,10 @@ def notificar(turno: dict, todos: list[dict]) -> None:
     print(f"  {msg}")
     if len(todos) > 1:
         print(f"\n  Total de turnos disponibles: {len(todos)}")
-        for t in todos:
+        for t in todos[:MAX_LISTADO]:
             print(f"    - Día {t.get('dia')}: {t.get('hora')} ({t.get('lugar', '')})")
+        if len(todos) > MAX_LISTADO:
+            print(f"    … y {len(todos) - MAX_LISTADO} más")
     print("=" * 60)
     print()
 
@@ -256,9 +263,15 @@ Ver también: multi-session.example.sh
     parser.add_argument("--solo-cercano", action="store_true",
                         help="Más rápido: se detiene en el primer día con horarios "
                              "(la notificación no lista todos los turnos disponibles)")
+    parser.add_argument("--sin-api", action="store_true",
+                        help="Desactiva la vía rápida (consulta directa al endpoint del portal) "
+                             "y usa siempre el flujo completo con formulario")
     parser.add_argument("--no-parar", action="store_true",
                         help="No detenerse al encontrar turno, seguir buscando")
     args = parser.parse_args()
+
+    if args.sin_api:
+        ac.USAR_API = False
 
     # Configurar aislamiento CDP antes de tocar Chrome
     global _SESSION_LABEL

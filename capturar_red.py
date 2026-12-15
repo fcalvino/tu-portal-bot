@@ -140,6 +140,31 @@ class Capturador:
         for rid in self.orden:
             r = self.reqs[rid]
             body = r.get("resp_body")
+            fecha_param, claves_post = None, None
+            if r.get("post_data"):
+                try:
+                    pd = json.loads(r["post_data"])
+                    if isinstance(pd, dict):
+                        claves_post = sorted(pd.keys())
+                        f = pd.get("fecha")
+                        # una fecha no es dato personal: se muestra tal cual (solo caracteres de fecha)
+                        if isinstance(f, (str, int)) and re.fullmatch(r"[\d/\-A-Za-z:. T+Z]{1,40}", str(f)):
+                            fecha_param = f
+                except Exception:
+                    pass
+            resp_items, agendas = None, None
+            if isinstance(body, str):
+                try:
+                    arr = json.loads(body)
+                    if isinstance(arr, list):
+                        resp_items = len(arr)
+                        cuenta: dict[str, int] = {}
+                        for it in arr:
+                            if isinstance(it, dict) and it.get("agendaNombre"):
+                                cuenta[it["agendaNombre"]] = cuenta.get(it["agendaNombre"], 0) + 1
+                        agendas = dict(sorted(cuenta.items(), key=lambda kv: -kv[1])[:15]) or None
+                except Exception:
+                    pass
             out.append({
                 "fase": r["fase"],
                 "metodo": r["metodo"],
@@ -149,6 +174,10 @@ class Capturador:
                 "mime": r.get("mime"),
                 "req_headers": enmascarar_headers(r["req_headers"]),
                 "post_data": enmascarar((r.get("post_data") or "")[:MAX_BODY]) if r.get("post_data") else None,
+                "claves_post": claves_post,
+                "fecha_param": fecha_param,
+                "resp_items": resp_items,
+                "resp_agendas": agendas,
                 "resp_len": len(body) if isinstance(body, str) else None,
                 "resp_body": enmascarar(body[:MAX_BODY]) if isinstance(body, str) else None,
             })
@@ -214,7 +243,12 @@ async def main() -> None:
 
     print(f"\n{len(datos)} peticiones XHR/fetch guardadas en {args.salida}\n")
     for d in datos:
-        print(f"[{d['fase']}] {d['metodo']} {d['status']} {d['url'][:140]}")
+        extra = ""
+        if d.get("fecha_param") is not None:
+            extra += f"  fecha={d['fecha_param']!r}"
+        if d.get("resp_items") is not None:
+            extra += f"  items={d['resp_items']}"
+        print(f"[{d['fase']}] {d['metodo']} {d['status']} {d['url'][:110]}{extra}")
     print("\nRevisá el archivo (datos personales) antes de compartirlo.")
 
 

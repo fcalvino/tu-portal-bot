@@ -1186,14 +1186,25 @@ async def buscar_turnos_en_rango(
     m_desde_num = _mes_a_num(mes_desde)
     m_hasta_num = _mes_a_num(mes_hasta)
 
+    # Si el mes final es anterior al inicial y el año es el mismo, el rango cruza de año
+    # (ej. Diciembre → Febrero): el final pertenece al año siguiente.
+    if m_desde_num and m_hasta_num and anio_hasta == anio_desde and m_hasta_num < m_desde_num:
+        anio_hasta = anio_desde + 1
+
     meses_a_visitar = []
-    if anio_desde == anio_hasta and m_desde_num and m_hasta_num and m_desde_num <= m_hasta_num:
-        for num in range(m_desde_num, m_hasta_num + 1):
-            nombre = MESES_INV.get(num, mes_desde)
-            meses_a_visitar.append((nombre, anio_desde))
+    if m_desde_num and m_hasta_num:
+        y, m = anio_desde, m_desde_num
+        while (y, m) <= (anio_hasta, m_hasta_num) and len(meses_a_visitar) < 24:
+            meses_a_visitar.append((MESES_INV.get(m, mes_desde), y))
+            m += 1
+            if m > 12:
+                m, y = 1, y + 1
     else:
         # fallback: visitar explícitamente los dos extremos (raro)
         meses_a_visitar = [(mes_desde, anio_desde), (mes_hasta, anio_hasta)]
+
+    inicio = (anio_desde, m_desde_num or 0, dia_desde)
+    fin = (anio_hasta, m_hasta_num or 0, dia_hasta)
 
     todos_los_turnos: list[dict] = []
 
@@ -1209,9 +1220,7 @@ async def buscar_turnos_en_rango(
         mes_num_actual = _mes_a_num(mes_n)
         for dia_label in sorted(dias):
             # No clickear días que el filtro de rango descartaría igual
-            if mes_num_actual == m_desde_num and dia_label < dia_desde:
-                continue
-            if mes_num_actual == m_hasta_num and dia_label > dia_hasta:
+            if not (inicio <= (an, mes_num_actual or 0, dia_label) <= fin):
                 continue
             horarios = await _extraer_horarios_dia(ws_url, dia_label)
             for h in horarios:
@@ -1232,9 +1241,7 @@ async def buscar_turnos_en_rango(
     for t in todos_los_turnos:
         d = int(t.get("dia") or 0)
         mn = int(t.get("_mes_num") or 0)
-        if mn == m_desde_num and d < dia_desde:
-            continue
-        if mn == m_hasta_num and d > dia_hasta:
+        if not (inicio <= (int(t.get("anio") or 0), mn, d) <= fin):
             continue
         filtrados.append(t)
 
@@ -1248,7 +1255,7 @@ async def buscar_turnos_en_rango(
         }
 
     # Orden cronológico real
-    filtrados.sort(key=lambda t: (t.get("_mes_num", 99), t.get("dia", 99), t.get("hora", "99:99")))
+    filtrados.sort(key=lambda t: (t.get("anio", 0), t.get("_mes_num", 99), t.get("dia", 99), t.get("hora", "99:99")))
     cercano = filtrados[0]
 
     return {

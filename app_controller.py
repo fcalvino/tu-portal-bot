@@ -898,7 +898,7 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
             _tryDismissBlocking();
             if (document.body.innerText.includes('Tu sesión ha expirado')) return 'SESSION_EXPIRED';
             if (document.querySelector('button.turno-disponible') ||
-                /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) \\d{{4}}/i
+                /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre)\\s+\\d{{4}}/i
                     .test(document.body.innerText)) break;
             await new Promise(r => setTimeout(r, 100));
         }}
@@ -939,7 +939,7 @@ async def _navegar_a_mes(ws_url: str, mes_nombre: str, anio: int) -> str:
 
     function norm(s) {{
         if (!s) return '';
-        let x = String(s).trim().toLowerCase();
+        let x = String(s).replace(/\\s+/g, ' ').trim().toLowerCase();
         x = x.replace(/[áàäâ]/g, 'a')
              .replace(/[éèëê]/g, 'e')
              .replace(/[íìïî]/g, 'i')
@@ -973,7 +973,7 @@ async def _navegar_a_mes(ws_url: str, mes_nombre: str, anio: int) -> str:
             if (btn) btn.click();
         }})();
         const monthMatch = document.body.innerText.match(
-            /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) (\\d{{4}})/i
+            /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre)\\s+(\\d{{4}})/i
         );
         if (!monthMatch) {{
             const _t = (document.body.innerText || '').replace(/\\s+/g, ' ').trim();
@@ -1023,7 +1023,7 @@ async def _navegar_a_mes(ws_url: str, mes_nombre: str, anio: int) -> str:
             while (Date.now() < dl) {{
                 await new Promise(r => setTimeout(r, 100));
                 const m = document.body.innerText.match(
-                    /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) (\\d{{4}})/i
+                    /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre)\\s+(\\d{{4}})/i
                 );
                 if (m && norm(m[0]) !== mesActualNorm) break;
             }}
@@ -1033,7 +1033,7 @@ async def _navegar_a_mes(ws_url: str, mes_nombre: str, anio: int) -> str:
 
     // Verificación final
     const finalMatch = document.body.innerText.match(
-        /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) (\\d{{4}})/i
+        /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre)\\s+(\\d{{4}})/i
     );
     if (finalMatch && norm(finalMatch[0]) === objetivoNorm) return 'OK';
 

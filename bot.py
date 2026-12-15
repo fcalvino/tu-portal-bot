@@ -253,6 +253,9 @@ Ver también: multi-session.example.sh
 
     parser.add_argument("--intervalo", type=int, default=5,
                         help="Segundos entre cada búsqueda")
+    parser.add_argument("--solo-cercano", action="store_true",
+                        help="Más rápido: se detiene en el primer día con horarios "
+                             "(la notificación no lista todos los turnos disponibles)")
     parser.add_argument("--no-parar", action="store_true",
                         help="No detenerse al encontrar turno, seguir buscando")
     args = parser.parse_args()
@@ -329,6 +332,7 @@ Ver también: multi-session.example.sh
                     mes_hasta=args.mes_hasta,
                     anio_hasta=args.anio,
                     dia_hasta=args.dia_hasta,
+                    solo_cercano=args.solo_cercano,
                 )
             else:
                 # Fallback legacy (mes único)
@@ -338,6 +342,7 @@ Ver también: multi-session.example.sh
                     mes=args.mes or args.mes_desde or "Junio",
                     anio=args.anio,
                     min_dia=args.min_dia,
+                    solo_cercano=args.solo_cercano,
                 )
             errores_seguidos = 0
 

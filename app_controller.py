@@ -715,10 +715,29 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
     })()
     """
     try:
+        # Marca en window: desaparece cuando la página realmente se recarga
+        await _cdp_eval(ws_url, "window.__reload_marker = 1; 'ok'", timeout=5.0)
         await _cdp_eval(ws_url, reload_js, timeout=5.0)
     except Exception:
         pass  # La navegación puede cortar la conexión WS, es esperado
-    await asyncio.sleep(4.0)
+
+    # Espera dinámica (máx 12s): marca ausente + documento cargado
+    deadline = asyncio.get_event_loop().time() + 12.0
+    await asyncio.sleep(0.3)
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            tg = await _wait_for_page_target(timeout=2.0)
+            if tg:
+                r = await _cdp_eval(
+                    tg["webSocketDebuggerUrl"],
+                    "(window.__reload_marker === undefined) && document.readyState !== 'loading'",
+                    timeout=3.0,
+                )
+                if r.get("value") is True:
+                    break
+        except Exception:
+            pass
+        await asyncio.sleep(0.15)
 
     # Paso 2: obtener nuevo ws_url después de la recarga
     target = await _wait_for_page_target(timeout=15.0)
@@ -788,9 +807,9 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
             pres.click();
         }}
     }})();
-    await new Promise(r => setTimeout(r, 400));
+    await new Promise(r => setTimeout(r, 150));
     _tryDismissBlocking();
-    await new Promise(r => setTimeout(r, 300));
+    await new Promise(r => setTimeout(r, 100));
 
     // Setter nativo para disparar correctamente Angular change detection en headless
     const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
@@ -824,9 +843,13 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
     const espMatch = espOpts.find(o => o.textContent.toLowerCase().includes('{especialidad.lower()}'));
     if (!espMatch) return 'ERROR: especialidad no encontrada';
     espMatch.click();
-    await new Promise(r => setTimeout(r, 800));
-    _tryDismissBlocking();
-    await new Promise(r => setTimeout(r, 200));
+    // Espera dinámica: lista de opciones cerrada y campo profesional habilitado (máx 2s)
+    for (let i = 0; i < 40; i++) {{
+        _tryDismissBlocking();
+        if (document.querySelectorAll('mat-option').length === 0 && !inputs[1].disabled) break;
+        await new Promise(r => setTimeout(r, 50));
+    }}
+    await new Promise(r => setTimeout(r, 100));
 
     // Profesional
     typeInto(inputs[1], '{profesional}');
@@ -843,8 +866,11 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
     const proMatch = proOpts.find(o => o.textContent.toLowerCase().includes('{profesional.lower()}'));
     if (!proMatch) return 'ERROR: profesional no encontrado';
     proMatch.click();
-    await new Promise(r => setTimeout(r, 400));
-    _tryDismissBlocking();
+    for (let i = 0; i < 20; i++) {{
+        _tryDismissBlocking();
+        if (document.querySelectorAll('mat-option').length === 0) break;
+        await new Promise(r => setTimeout(r, 50));
+    }}
     await new Promise(r => setTimeout(r, 100));
 
     // Click Buscar (y limpiar cualquier modal que haya aparecido al seleccionar)
@@ -853,9 +879,21 @@ async def _reiniciar_y_buscar(ws_url: str, especialidad: str, profesional: str) 
         b.textContent.trim().includes('Buscar'));
     if (!buscar) return 'ERROR: boton Buscar no encontrado';
     buscar.click();
-    await new Promise(r => setTimeout(r, 1200));
-    _tryDismissBlocking();
-    await new Promise(r => setTimeout(r, 1800));
+    await new Promise(r => setTimeout(r, 300));
+    // Espera dinámica: hasta que renderice el calendario (mes/año) o haya turnos (máx 4s)
+    {{
+        const dl = Date.now() + 4000;
+        while (Date.now() < dl) {{
+            _tryDismissBlocking();
+            if (document.body.innerText.includes('Tu sesión ha expirado')) return 'SESSION_EXPIRED';
+            if (document.querySelector('button.turno-disponible') ||
+                /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) \\d{{4}}/i
+                    .test(document.body.innerText)) break;
+            await new Promise(r => setTimeout(r, 100));
+        }}
+        await new Promise(r => setTimeout(r, 200));
+        _tryDismissBlocking();
+    }}
     return 'OK';
 }})()
 """
@@ -961,7 +999,18 @@ async def _navegar_a_mes(ws_url: str, mes_nombre: str, anio: int) -> str:
             went = true;
         }}
         if (!went) break;
-        await new Promise(r => setTimeout(r, 1500));
+        // Espera dinámica: hasta que cambie el mes mostrado (máx 2.5s)
+        {{
+            const dl = Date.now() + 2500;
+            while (Date.now() < dl) {{
+                await new Promise(r => setTimeout(r, 100));
+                const m = document.body.innerText.match(
+                    /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) (\\d{{4}})/i
+                );
+                if (m && norm(m[0]) !== mesActualNorm) break;
+            }}
+            await new Promise(r => setTimeout(r, 150));
+        }}
     }}
 
     // Verificación final
@@ -1002,8 +1051,23 @@ async def _extraer_horarios_dia(ws_url: str, dia_label: int) -> list[dict]:
     const dayBtn = [...document.querySelectorAll('button.turno-disponible')]
         .find(b => b.textContent.trim() === '{dia_label}');
     if (!dayBtn) return JSON.stringify([]);
+    const _sig = () => {{
+        const s = document.body.innerText.split('Turnos Disponibles')[1];
+        return s ? s.slice(0, 600) : '';
+    }};
+    const antes = _sig();
     dayBtn.click();
-    await new Promise(r => setTimeout(r, 2000));
+    // Espera dinámica: hasta que la tabla cambie y se estabilice (máx 4s)
+    {{
+        const dl = Date.now() + 4000;
+        let prev = null;
+        while (Date.now() < dl) {{
+            await new Promise(r => setTimeout(r, 100));
+            const cur = _sig();
+            if (cur && cur !== antes && cur === prev) break;
+            prev = cur;
+        }}
+    }}
 
     // Parsear la tabla de turnos
     const section = document.body.innerText.split('Turnos Disponibles')[1];
@@ -1060,6 +1124,7 @@ async def buscar_turnos_en_rango(
     mes_hasta: str,
     anio_hasta: int,
     dia_hasta: int,
+    solo_cercano: bool = False,
 ) -> dict:
     """
     Busca turnos disponibles en un rango de fechas INCLUSIVO que puede cruzar meses.
@@ -1123,7 +1188,13 @@ async def buscar_turnos_en_rango(
             continue
 
         dias = await _obtener_dias_disponibles(ws_url)
+        mes_num_actual = _mes_a_num(mes_n)
         for dia_label in sorted(dias):
+            # No clickear días que el filtro de rango descartaría igual
+            if mes_num_actual == m_desde_num and dia_label < dia_desde:
+                continue
+            if mes_num_actual == m_hasta_num and dia_label > dia_hasta:
+                continue
             horarios = await _extraer_horarios_dia(ws_url, dia_label)
             for h in horarios:
                 if h.get("dia") is None:
@@ -1133,6 +1204,10 @@ async def buscar_turnos_en_rango(
                 h["anio"] = an
                 h["_mes_num"] = _mes_a_num(mes_n) or _parse_mes_from_fecha(h.get("fecha")) or 0
             todos_los_turnos.extend(horarios)
+            if solo_cercano and horarios:
+                break  # días en orden ascendente: el primero con horarios es el más cercano
+        if solo_cercano and todos_los_turnos:
+            break
 
     # Filtro INCLUSIVO por rango
     filtrados = []
@@ -1172,6 +1247,7 @@ async def buscar_turno_mas_cercano(
     mes: str,
     anio: int,
     min_dia: int | None = None,
+    solo_cercano: bool = False,
 ) -> dict:
     """
     Flujo completo de búsqueda:
@@ -1240,11 +1316,16 @@ async def buscar_turno_mas_cercano(
     # Usamos el label solo para el clic y como fallback / diagnóstico (dia_label).
     todos_los_turnos = []
     for dia_label in sorted(dias):
+        # min_dia: no clickear días que el filtro descartaría igual
+        if min_dia is not None and dia_label <= min_dia:
+            continue
         horarios = await _extraer_horarios_dia(ws_url, dia_label)
         for h in horarios:
             if h.get("dia") is None:
                 h["dia"] = _dia_desde_fecha(h.get("fecha")) or dia_label
         todos_los_turnos.extend(horarios)
+        if solo_cercano and horarios:
+            break  # días ascendentes: el primero con horarios es el más cercano
 
     # Diagnóstico de consistencia (útil para analizar si el proceso identificaba bien el día solicitado).
     # Muestra mismatches entre el label del botón del calendario que se clickeó vs. el día contenido en la 'fecha' del turno.

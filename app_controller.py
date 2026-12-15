@@ -1069,56 +1069,75 @@ async def _extraer_horarios_dia(ws_url: str, dia_label: int) -> list[dict]:
     const dayBtn = [...document.querySelectorAll('button.turno-disponible')]
         .find(b => b.textContent.trim() === '{dia_label}');
     if (!dayBtn) return JSON.stringify([]);
-    const _sig = () => {{
-        const s = document.body.innerText.split('Turnos Disponibles')[1];
-        return s ? s.slice(0, 600) : '';
+    const MES_NUM = {{enero:1,febrero:2,marzo:3,abril:4,mayo:5,junio:6,julio:7,agosto:8,
+                     septiembre:9,setiembre:9,octubre:10,noviembre:11,diciembre:12}};
+    const AB = ['','ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
+    const AB_NUM = {{}}; AB.forEach((a, i) => {{ if (a) AB_NUM[a] = i; }});
+    const _norm = s => s.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+    const esLugar = l => l.includes('POLICLINICA') || l.includes('HOSPITAL') || l.includes('Centro');
+    const esDireccion = l => l.includes('Pueyrredón') || l.includes('Dirección') || l.includes('Av.');
+    const RE_HORA = /^\\d{{2}}:\\d{{2}}$/;
+    const RE_FECHA_CORTA = /^(\\d{{2}})-([A-Z]{{3}})-(\\d{{2}})$/;
+    const RE_FECHA_LARGA = /^(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\\s+(\\d{{1,2}})\\s+de\\s+([a-z]+)\\s+de\\s+(\\d{{4}})$/;
+
+    // Parser tolerante: reconoce el formato nuevo ("Martes 19 De Enero De 2027") y el viejo
+    // ("19-ENE-27"). Un campo ya completado en el turno actual inicia un turno nuevo, así que
+    // funciona tanto si la hora viene antes como después de la fecha en el DOM.
+    const parsear = () => {{
+        const lines = (document.body.innerText || '').split('\\n').map(l => l.trim()).filter(Boolean);
+        const out = [];
+        let t = null;
+        const cerrar = () => {{ if (t && t.hora) out.push(t); t = null; }};
+        for (const line of lines) {{
+            const nl = _norm(line);
+            let m;
+            if ((m = line.match(RE_FECHA_CORTA)) || (m = nl.match(RE_FECHA_LARGA))) {{
+                let fecha, dia, mes, anio;
+                if (line.match(RE_FECHA_CORTA)) {{
+                    dia = parseInt(m[1], 10); mes = AB_NUM[m[2]] || 0; anio = 2000 + parseInt(m[3], 10);
+                    fecha = line;
+                }} else {{
+                    dia = parseInt(m[1], 10); mes = MES_NUM[m[2]] || 0; anio = parseInt(m[3], 10);
+                    fecha = String(dia).padStart(2, '0') + '-' + (AB[mes] || '???') + '-' + String(anio).slice(-2);
+                }}
+                if (t && t.fecha) cerrar();
+                if (!t) t = {{}};
+                t.fecha = fecha; t.dia = dia; t._mes_num = mes; t.anio = anio;
+                continue;
+            }}
+            if (RE_HORA.test(line)) {{
+                if (t && t.hora) cerrar();
+                if (!t) t = {{}};
+                t.hora = line;
+                continue;
+            }}
+            if (!t) continue;
+            if (esLugar(line)) {{ t.lugar = line; continue; }}
+            if (esDireccion(line)) {{ t.direccion = line; continue; }}
+            if (!t.profesional && !/^\\d/.test(line) && line.length < 90) t.profesional = line;
+        }}
+        cerrar();
+        return out;
     }};
+    const _sig = () => JSON.stringify(parsear().slice(0, 6).map(x => [x.fecha, x.hora]));
+    const _vacio = JSON.stringify([]);
+
     const antes = _sig();
     dayBtn.click();
-    // Espera dinámica: hasta que la tabla cambie y se estabilice (máx 4s)
+    // Espera dinámica: hasta que la lista cambie (o, si no cambia, se vea estable ≥700ms). Máx 4s.
     {{
-        const dl = Date.now() + 4000;
+        const t0 = Date.now();
         let prev = null;
-        while (Date.now() < dl) {{
+        while (Date.now() - t0 < 4000) {{
             await new Promise(r => setTimeout(r, 100));
             const cur = _sig();
-            if (cur && cur !== antes && cur === prev) break;
+            if (cur !== _vacio && cur === prev && (cur !== antes || Date.now() - t0 >= 700)) break;
             prev = cur;
         }}
     }}
 
-    // Parsear la tabla de turnos
-    const section = document.body.innerText.split('Turnos Disponibles')[1];
-    if (!section) return JSON.stringify([]);
-
-    const turnos = [];
-    const lines = section.split('\\n').map(l => l.trim()).filter(Boolean);
-    const esLugar = l => l.includes('POLICLINICA') || l.includes('HOSPITAL') || l.includes('Centro');
-    const esDireccion = l => l.includes('Pueyrredón') || l.includes('Dirección') || l.includes('Av.');
-    let turno = {{}};
-    let esperandoProfesional = false;
-    for (const line of lines) {{
-        if (line.startsWith('Fecha')) {{
-            if (turno.hora) turnos.push(turno);
-            turno = {{}};
-            esperandoProfesional = false;
-        }}
-        if (line.match(/^\\d{{2}}-[A-Z]{{3}}-\\d{{2}}$/)) turno.fecha = line;
-        if (line.match(/^\\d{{2}}:\\d{{2}}$/)) {{ turno.hora = line; esperandoProfesional = true; }}
-        if (esLugar(line))      {{ turno.lugar = line;    esperandoProfesional = false; }}
-        if (esDireccion(line))  {{ turno.direccion = line; esperandoProfesional = false; }}
-        if (esperandoProfesional && !turno.profesional && !esLugar(line) && !esDireccion(line) && !line.match(/^\\d/))
-            turno.profesional = line;
-    }}
-    if (turno.hora) turnos.push(turno);
-
-    // Derivar 'dia' del dato real del portal (fecha), no del label del botón.
-    // Guardamos dia_label solo para diagnóstico / auditoría.
+    const turnos = parsear();
     for (const t of turnos) {{
-        if (t.fecha) {{
-            const d = parseInt(t.fecha.substring(0, 2), 10);
-            if (!isNaN(d)) t.dia = d;
-        }}
         if (t.dia == null) t.dia = {dia_label};
         t.dia_label = {dia_label};
     }}
@@ -1131,6 +1150,32 @@ async def _extraer_horarios_dia(ws_url: str, dia_label: int) -> list[dict]:
         return json.loads(raw)
     except Exception:
         return []
+
+
+async def _texto_visible(ws_url: str, n: int = 500) -> str:
+    """Texto visible de la página (para diagnóstico cuando la extracción no devuelve nada)."""
+    try:
+        r = await _cdp_eval(
+            ws_url,
+            f"(document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, {n})",
+            timeout=5.0,
+        )
+        return str(r.get("value", ""))
+    except Exception as e:
+        return f"<error: {e}>"
+
+
+def _deduplicar_turnos(turnos: list[dict]) -> list[dict]:
+    """Quita repetidos (la lista del portal puede ser global y repetirse al clickear días)."""
+    vistos: set = set()
+    out: list[dict] = []
+    for t in turnos:
+        k = (t.get("fecha"), t.get("hora"), t.get("lugar"), t.get("profesional"))
+        if k in vistos:
+            continue
+        vistos.add(k)
+        out.append(t)
+    return out
 
 
 async def buscar_turnos_en_rango(
@@ -1207,6 +1252,7 @@ async def buscar_turnos_en_rango(
     fin = (anio_hasta, m_hasta_num or 0, dia_hasta)
 
     todos_los_turnos: list[dict] = []
+    hubo_dias = False
 
     for mes_n, an in meses_a_visitar:
         nav_result = await _navegar_a_mes(ws_url, mes_n, an)
@@ -1217,6 +1263,7 @@ async def buscar_turnos_en_rango(
             continue
 
         dias = await _obtener_dias_disponibles(ws_url)
+        hubo_dias = hubo_dias or bool(dias)
         mes_num_actual = _mes_a_num(mes_n)
         for dia_label in sorted(dias):
             # No clickear días que el filtro de rango descartaría igual
@@ -1227,14 +1274,24 @@ async def buscar_turnos_en_rango(
                 if h.get("dia") is None:
                     h["dia"] = _parse_dia_from_fecha(h.get("fecha")) or _dia_desde_fecha(h.get("fecha")) or dia_label
                 # Enriquecer para filtro y orden multi-mes
-                h["mes"] = mes_n
-                h["anio"] = an
-                h["_mes_num"] = _mes_a_num(mes_n) or _parse_mes_from_fecha(h.get("fecha")) or 0
+                # Preferir mes/año que reporta el propio turno (el portal puede listar varios meses)
+                h["_mes_num"] = h.get("_mes_num") or _parse_mes_from_fecha(h.get("fecha")) or _mes_a_num(mes_n) or 0
+                h["anio"] = h.get("anio") or an
+                h["mes"] = MESES_INV.get(h["_mes_num"], mes_n)
             todos_los_turnos.extend(horarios)
-            if solo_cercano and horarios:
-                break  # días en orden ascendente: el primero con horarios es el más cercano
+            if solo_cercano and any(
+                inicio <= (int(h.get("anio") or 0), int(h.get("_mes_num") or 0), int(h.get("dia") or 0)) <= fin
+                for h in horarios
+            ):
+                break  # días en orden ascendente: el primero con turnos en rango es el más cercano
         if solo_cercano and todos_los_turnos:
             break
+
+    if hubo_dias and not todos_los_turnos:
+        log.warning("Hay días disponibles en el calendario pero no se extrajo ningún horario. "
+                    "Texto visible: %s", await _texto_visible(ws_url, 600))
+
+    todos_los_turnos = _deduplicar_turnos(todos_los_turnos)
 
     # Filtro INCLUSIVO por rango
     filtrados = []
@@ -1351,6 +1408,11 @@ async def buscar_turno_mas_cercano(
         todos_los_turnos.extend(horarios)
         if solo_cercano and horarios:
             break  # días ascendentes: el primero con horarios es el más cercano
+
+    if not todos_los_turnos:
+        log.warning("Hay días disponibles en el calendario pero no se extrajo ningún horario. "
+                    "Texto visible: %s", await _texto_visible(ws_url, 600))
+    todos_los_turnos = _deduplicar_turnos(todos_los_turnos)
 
     # Diagnóstico de consistencia (útil para analizar si el proceso identificaba bien el día solicitado).
     # Muestra mismatches entre el label del botón del calendario que se clickeó vs. el día contenido en la 'fecha' del turno.

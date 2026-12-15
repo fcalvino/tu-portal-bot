@@ -969,7 +969,8 @@ async def _navegar_a_mes(ws_url: str, mes_nombre: str, anio: int) -> str:
         const monthMatch = document.body.innerText.match(
             /(Enero|Febrero|Marzo|Abril|Mayo|Junio|Julio|Agosto|Septiembre|Octubre|Noviembre|Diciembre) (\\d{{4}})/i
         );
-        if (!monthMatch) return 'ERROR: no se encontró mes en el calendario';
+        if (!monthMatch) return 'ERROR: no se encontró mes en el calendario (texto visible: ' +
+            (document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 300) + ')';
 
         const mesActualRaw = monthMatch[0];
         const mesActualNorm = norm(mesActualRaw);
